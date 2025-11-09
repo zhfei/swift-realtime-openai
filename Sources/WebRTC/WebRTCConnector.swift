@@ -20,7 +20,7 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
             self.receivedFrameCount += 1
             self.lastReceivedTime = Date()
         }
-        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
+//        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
         
         // 处理 PCM 数据
         processPCMBuffer(pcmBuffer)
@@ -417,7 +417,7 @@ extension WebRTCConnector: LKRTCPeerConnectionDelegate {
             // 创建并添加音频渲染器以获取 PCM 数据
             let renderer = RemoteAudioRenderer()
             renderer.onAudioData = { [weak self] pcmData in
-                print("  - pcmData: \(pcmData)")
+//                print("  - pcmData: \(pcmData)")
                 // 将 PCM 数据通过流传递出去
                 self?.remoteAudioPCMContinuation.yield(pcmData)
             }
