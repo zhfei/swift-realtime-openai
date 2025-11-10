@@ -7,6 +7,67 @@ import Foundation
 import FoundationNetworking
 #endif
 
+final class PCMWriter {
+    private var fileHandle: FileHandle?
+    private var dataSize: UInt32 = 0
+    private let path: String
+    private let sampleRate: UInt32
+    private let channels: UInt16
+
+    init(path: String, sampleRate: Double, channels: AVAudioChannelCount) {
+        self.path = path
+        self.sampleRate = UInt32(sampleRate)
+        self.channels = UInt16(channels)
+    }
+
+    func start() {
+        FileManager.default.createFile(atPath: path, contents: nil)
+        fileHandle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        writeWAVHeader()
+    }
+
+    func write(pcm: Data) {
+        fileHandle?.write(pcm)
+        dataSize += UInt32(pcm.count)
+    }
+
+    func stop() {
+        guard let fh = fileHandle else { return }
+
+        /// 更新文件头中的大小信息
+        let riffSize = dataSize + 36
+        fh.seek(toFileOffset: 4)
+        fh.write(withUnsafeBytes(of: riffSize.littleEndian) { Data($0) })
+
+        fh.seek(toFileOffset: 40)
+        fh.write(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
+
+        try? fh.close()
+    }
+
+    private func writeWAVHeader() {
+        let byteRate = sampleRate * UInt32(channels) * 2
+        let blockAlign = channels * 2
+
+        var header = Data()
+        
+        header.append("RIFF".data(using: .ascii)!)
+        header.append(withUnsafeBytes(of: UInt32(0).littleEndian) { Data($0) }) // placeholder
+        header.append("WAVEfmt ".data(using: .ascii)!)
+        header.append(withUnsafeBytes(of: UInt32(16).littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: UInt16(1).littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: channels.littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: sampleRate.littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: byteRate.littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: UInt16(blockAlign).littleEndian) { Data($0) })
+        header.append(withUnsafeBytes(of: UInt16(16).littleEndian) { Data($0) })
+        header.append("data".data(using: .ascii)!)
+        header.append(withUnsafeBytes(of: UInt32(0).littleEndian) { Data($0) })
+
+        fileHandle?.write(header)
+    }
+}
+
 /// 远程音频渲染器，用于获取下行音频轨道的 PCM 数据
 private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     // 数据接收统计
@@ -14,13 +75,24 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     private(set) var lastReceivedTime: Date?
     private let lockQueue = DispatchQueue(label: "com.realtime.audio.renderer")
     
+    var onAudioData: ((Data) -> Void)?
+    var writer: PCMWriter?
+
+    init(writer: PCMWriter?) {
+        self.writer = writer
+    }
+
+    func setWriter(_ writer: PCMWriter?) {
+        self.writer = writer
+    }
+    
     func render(pcmBuffer: AVAudioPCMBuffer) {
         lockQueue.async { [weak self] in
             guard let self = self else { return }
             self.receivedFrameCount += 1
             self.lastReceivedTime = Date()
         }
-//        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
+        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
         
         // 处理 PCM 数据
         processPCMBuffer(pcmBuffer)
@@ -38,65 +110,13 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
         if let channelData = buffer.int16ChannelData {
             let int16Data = channelData[0]
             let pcmData = Data(bytes: int16Data, count: dataSize)
+            
+            // ✅ 录音写入
+            writer?.write(pcm: pcmData)
             onAudioData?(pcmData)
         }
     }
-    
-	var onAudioData: ((Data) -> Void)?
-	
-//	func renderSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-//		// 从 CMSampleBuffer 中提取音频数据
-//		guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
-//			return
-//		}
-//		
-//		// 获取音频格式信息
-//		let audioFormatList = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)
-//		guard let audioFormat = audioFormatList?.pointee else {
-//			return
-//		}
-//		
-//		// 获取音频数据块
-//		var blockBuffer: CMBlockBuffer?
-//		let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-//			sampleBuffer,
-//			bufferListSizeNeededOut: nil,
-//			bufferListOut: nil,
-//			bufferListSize: 0,
-//			blockBufferAllocator: nil,
-//			blockBufferMemoryAllocator: nil,
-//			flags: 0,
-//			blockBufferOut: &blockBuffer
-//		)
-//		
-//		guard status == noErr, let blockBuffer = blockBuffer else {
-//			return
-//		}
-//		
-//		// 获取帧数
-//		let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
-//		let numChannels = Int(audioFormat.mChannelsPerFrame)
-//		let bytesPerSample = Int(audioFormat.mBitsPerChannel / 8)
-//		let dataSize = Int(numSamples) * numChannels * bytesPerSample
-//		
-//		// 分配内存并复制数据
-//		var dataPointer: UnsafeMutablePointer<Int8>?
-//		let blockBufferStatus = CMBlockBufferGetDataPointer(
-//			blockBuffer,
-//			atOffset: 0,
-//			lengthAtOffsetOut: nil,
-//			totalLengthOut: nil,
-//			dataPointerOut: &dataPointer
-//		)
-//		
-//		guard blockBufferStatus == noErr, let pointer = dataPointer else {
-//			return
-//		}
-//		
-//		// 创建 Data 对象
-//		let audioData = Data(bytes: pointer, count: dataSize)
-//		onAudioData?(audioData)
-//	}
+
 }
 
 @Observable public final class WebRTCConnector: NSObject, Connector, Sendable {
@@ -380,6 +400,34 @@ private extension WebRTCConnector {
 		  - 原因: \(status.reason ?? "正常")
 		""")
 	}
+    
+    func startRecordingRemoteAudio() {
+        guard let track = remoteAudioTrack else { return }
+        
+        let file = NSHomeDirectory() + "/Documents/remote_ai_\(Date().timeIntervalSince1970).wav"
+
+        let writer = PCMWriter(
+            path: file,
+            sampleRate: 48000,      // WebRTC 默认
+            channels: 1             // 通话是单声道
+        )
+        writer.start()
+
+        remoteAudioRenderer = RemoteAudioRenderer(writer: writer)
+
+        track.add(remoteAudioRenderer!)
+        
+        // 开始监控音频轨道状态
+        startAudioTrackMonitoring(audioTrack: audioTrack, renderer: remoteAudioRenderer!)
+        print("✅ 远端录音开始, 保存到: \(file)")
+    }
+    
+    func stopRecordingRemoteAudio() {
+        remoteAudioTrack?.remove(remoteAudioRenderer!)
+        remoteAudioRenderer?.writer?.stop()
+
+        print("✅ 远端录音已停止")
+    }
 }
 
 // MARK: - 音频轨道状态结构体
@@ -414,20 +462,19 @@ extension WebRTCConnector: LKRTCPeerConnectionDelegate {
             print("  - 是否启用: \(audioTrack.isEnabled)")
             print("  - 状态: \(audioTrack.readyState.rawValue)")
             
-            // 创建并添加音频渲染器以获取 PCM 数据
-            let renderer = RemoteAudioRenderer()
-            renderer.onAudioData = { [weak self] pcmData in
-//                print("  - pcmData: \(pcmData)")
-                // 将 PCM 数据通过流传递出去
-                self?.remoteAudioPCMContinuation.yield(pcmData)
-            }
-            
-            audioTrack.add(renderer)
-            self.remoteAudioRenderer = renderer
+//            // 创建并添加音频渲染器以获取 PCM 数据
+//            let renderer = RemoteAudioRenderer(writer: PCMWriter(path: <#String#>, sampleRate: <#Double#>, channels: <#AVAudioChannelCount#>))
+//            renderer.onAudioData = { [weak self] pcmData in
+////                print("  - pcmData: \(pcmData)")
+//                // 将 PCM 数据通过流传递出去
+//                self?.remoteAudioPCMContinuation.yield(pcmData)
+//            }
+//            
+//            audioTrack.add(renderer)
+//            self.remoteAudioRenderer = renderer
             self.remoteAudioTrack = audioTrack
             
-            // 开始监控音频轨道状态
-            startAudioTrackMonitoring(audioTrack: audioTrack, renderer: renderer)
+
             
             print("[WebRTCConnector] ✅ [远程音频轨道] 已添加音频渲染器，开始接收 PCM 数据")
             
@@ -464,8 +511,14 @@ extension WebRTCConnector: LKRTCDataChannelDelegate {
 	public func dataChannelDidChangeState(_ dataChannel: LKRTCDataChannel) {
 		Task { @MainActor [state = dataChannel.readyState] in
 			switch state {
-				case .open: status = .connected
+				case .open: 
+					status = .connected
+					//延时2s 调用 startRecordingRemoteAudio()
+					try? await Task.sleep(nanoseconds: 2_000_000_000)
+					startRecordingRemoteAudio()
 				case .closing, .closed: status = .disconnected
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    stopRecordingRemoteAudio()
 				default: break
 			}
 		}
