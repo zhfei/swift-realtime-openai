@@ -7,6 +7,67 @@ import Foundation
 import FoundationNetworking
 #endif
 
+
+
+
+
+
+
+
+
+/// 混音器：把两路 16-bit PCM 混为一路。对长度不一致会做填 0 处理。
+final class AudioMixer {
+    /// 混音（16-bit little endian PCM）
+    /// - 返回：混合后的 Data（与较大输入长度一致）
+    func mix(pcmA: Data?, pcmB: Data?) -> Data {
+        // 如果一方为空，返回另一方（或空）
+        if pcmA == nil && pcmB == nil { return Data() }
+        if pcmA == nil { return pcmB! }
+        if pcmB == nil { return pcmA! }
+
+        let a = pcmA!
+        let b = pcmB!
+
+        // 以最长为准，短的用 0 填充（静音）
+        let maxByteCount = max(a.count, b.count)
+        let minByteCount = min(a.count, b.count)
+
+        // 若尺寸未按 2 字节对齐，修整（应为 int16）
+        let alignedMax = maxByteCount - (maxByteCount % 2)
+        let alignedMin = minByteCount - (minByteCount % 2)
+
+        var mixed = Data(count: alignedMax)
+
+        a.withUnsafeBytes { aPtr in
+            b.withUnsafeBytes { bPtr in
+                mixed.withUnsafeMutableBytes { outPtr in
+                    let a16 = aPtr.bindMemory(to: Int16.self)
+                    let b16 = bPtr.bindMemory(to: Int16.self)
+                    let o16 = outPtr.bindMemory(to: Int16.self)
+
+                    let countMax = alignedMax / 2
+                    let countMin = alignedMin / 2
+
+                    for i in 0..<countMax {
+                        let aval: Int
+                        if i < a16.count { aval = Int(a16[i]) } else { aval = 0 }
+                        let bval: Int
+                        if i < b16.count { bval = Int(b16[i]) } else { bval = 0 }
+
+                        // 求和并 clamp 到 int16 范围
+                        let sum = aval + bval
+                        let clamped = sum > 32767 ? 32767 : (sum < -32768 ? -32768 : sum)
+                        o16[i] = Int16(clamped)
+                    }
+                }
+            }
+        }
+
+        return mixed
+    }
+}
+
+
 final class PCMWriter {
     private var fileHandle: FileHandle?
     private var dataSize: UInt32 = 0
@@ -92,7 +153,7 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
             self.receivedFrameCount += 1
             self.lastReceivedTime = Date()
         }
-        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
+//        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
         
         // 处理 PCM 数据
         processPCMBuffer(pcmBuffer)
@@ -148,6 +209,18 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
 	/// 远程音频 PCM 数据流
     nonisolated(unsafe)public let remoteAudioPCMData: AsyncStream<Data>
     nonisolated(unsafe)private let remoteAudioPCMContinuation: AsyncStream<Data>.Continuation
+    
+    // 录完整通话需要的字段
+    nonisolated(unsafe)private var mixer = AudioMixer()
+
+    nonisolated(unsafe)private var writerForFullCall: PCMWriter?
+    nonisolated(unsafe)private var lastLocalPCM: Data?
+    nonisolated(unsafe)private var lastRemotePCM: Data?
+    nonisolated(unsafe)private var localAudioEngine: AVAudioEngine?
+    
+
+    /// 用于保证混音与写文件的顺序，避免并发写冲突
+    private let mixQueue = DispatchQueue(label: "com.realtime.audio.mixQueue")
 
 	private let stream: AsyncThrowingStream<ServerEvent, Error>.Continuation
 
@@ -428,6 +501,135 @@ private extension WebRTCConnector {
 
         print("✅ 远端录音已停止")
     }
+    
+    func startFullCallRecording() {
+        // 准备 writer
+        let file = NSHomeDirectory() + "/Documents/full_call_\(Date().timeIntervalSince1970).wav"
+        let writer = PCMWriter(path: file, sampleRate: 48000, channels: 1)
+        writer.start()
+        self.writerForFullCall = writer
+
+        // 本地 track（上行）
+        startCaptureLocalPCM()
+
+        // Remote renderer（若已有 remoteAudioRenderer, 复用；否则创建）
+        if remoteAudioRenderer == nil {
+            remoteAudioRenderer = RemoteAudioRenderer(writer: nil) // writer 留空，混音写入统一 writer
+        }
+        remoteAudioRenderer?.onAudioData = { [weak self] pcm in
+            guard let self = self else { return }
+            self.mixQueue.async {
+                self.lastRemotePCM = pcm
+                self.mixAndWriteIfNeeded()
+            }
+        }
+
+        // attach remote renderer if track exists
+        if let rTrack = remoteAudioTrack, let rRenderer = remoteAudioRenderer {
+            rTrack.add(rRenderer)
+        }
+
+        print("🎙️ 【FullCall】开始录制，保存路径: \(file)")
+    }
+
+    func stopFullCallRecording() {
+        mixQueue.sync { } // 等待队列清空所有待处理的混音任务
+
+        // detach renderers
+        if let rTrack = remoteAudioTrack, let rRenderer = remoteAudioRenderer {
+            rTrack.remove(rRenderer)
+        }
+
+        // flush & close writer
+        writerForFullCall?.stop()
+        writerForFullCall = nil
+
+        localAudioEngine?.stop()
+        // 清理缓存
+        lastLocalPCM = nil
+        lastRemotePCM = nil
+        // 注意：不要把 remoteAudioRenderer 置 nil（如果仍想单独使用远端录音），可按需求修改
+        print("🛑 【FullCall】停止录制")
+    }
+    
+    private func mixAndWriteIfNeeded() {
+        // 在 mixQueue 上调用
+        guard let writer = writerForFullCall else { return }
+
+        // If both are nil, skip
+        if lastLocalPCM == nil && lastRemotePCM == nil { return }
+
+        // 选择把现有最新的两路混在一起（若一方为空，视为静音）
+        let mixed = mixer.mix(pcmA: lastLocalPCM, pcmB: lastRemotePCM)
+
+        // 写入文件
+        writer.write(pcm: mixed)
+
+        // 清空已写入数据，避免重复写入同一帧
+        lastLocalPCM = nil
+        lastRemotePCM = nil
+    }
+    
+    /// 将浮点PCM缓冲区转换为int16格式的Data
+    /// - Parameter buffer: AVAudioPCMBuffer，包含浮点PCM数据（Float32，范围-1.0到1.0）
+    /// - Returns: Data，包含int16格式的PCM数据（Int16，范围-32768到32767）
+    private func convertFloatBufferToInt16(_ buffer: AVAudioPCMBuffer) -> Data {
+        guard let floatChannelData = buffer.floatChannelData else {
+            return Data()
+        }
+        
+        let frameLength = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        let sampleCount = frameLength * channels
+        
+        // 创建Int16数组
+        var int16Samples = [Int16](repeating: 0, count: sampleCount)
+        
+        // 转换浮点数据为int16
+        for channel in 0..<channels {
+            let channelData = floatChannelData[channel]
+            for frame in 0..<frameLength {
+                let floatValue = channelData[frame]
+                // 将 -1.0 到 1.0 的范围转换为 -32768 到 32767
+                let scaledValue = floatValue * 32767.0
+                // 处理边界情况，确保值在Int16范围内
+                let clampedValue = max(-32768.0, min(32767.0, scaledValue))
+                let int16Value = Int16(clampedValue)
+                
+                // 如果是多声道，交错存储（L, R, L, R...）
+                // 如果是单声道，直接存储
+                let index = frame * channels + channel
+                int16Samples[index] = int16Value
+            }
+        }
+        
+        // 将Int16数组转换为Data（little-endian字节序）
+        return int16Samples.withUnsafeBytes { Data($0) }
+    }
+    
+    func startCaptureLocalPCM() {
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker])
+        try? audioSession.setActive(true)
+
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.inputFormat(forBus: 0)
+
+        input.installTap(onBus: 0, bufferSize: 960, format: format) { buffer, _ in
+            // ⚠️ 这里是浮点 PCM，需要转 int16
+            let pcmData = self.convertFloatBufferToInt16(buffer)
+            self.lastLocalPCM = pcmData
+            self.mixQueue.async {
+                self.mixAndWriteIfNeeded()
+            }
+        }
+
+        try? engine.start()
+        self.localAudioEngine = engine
+    }
+    
+
 }
 
 // MARK: - 音频轨道状态结构体
@@ -515,10 +717,10 @@ extension WebRTCConnector: LKRTCDataChannelDelegate {
 					status = .connected
 					//延时2s 调用 startRecordingRemoteAudio()
 					try? await Task.sleep(nanoseconds: 2_000_000_000)
-					startRecordingRemoteAudio()
+                    startFullCallRecording()
 				case .closing, .closed: status = .disconnected
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    stopRecordingRemoteAudio()
+                    stopFullCallRecording()
 				default: break
 			}
 		}
