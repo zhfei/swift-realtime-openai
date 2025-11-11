@@ -21,20 +21,24 @@ final class AudioMixer {
     /// - 返回：混合后的 Data（与较大输入长度一致）
     func mix(pcmA: Data?, pcmB: Data?) -> Data {
         // 如果一方为空，返回另一方（或空）
-        if pcmA == nil && pcmB == nil { return Data() }
-        if pcmA == nil { return pcmB! }
-        if pcmB == nil { return pcmA! }
+        if pcmA == nil && pcmB == nil {
+            return Data()
+        }
+        if pcmA == nil {
+            return pcmB!
+        }
+        if pcmB == nil {
+            return pcmA!
+        }
 
         let a = pcmA!
         let b = pcmB!
 
         // 以最长为准，短的用 0 填充（静音）
         let maxByteCount = max(a.count, b.count)
-        let minByteCount = min(a.count, b.count)
 
         // 若尺寸未按 2 字节对齐，修整（应为 int16）
         let alignedMax = maxByteCount - (maxByteCount % 2)
-        let alignedMin = minByteCount - (minByteCount % 2)
 
         var mixed = Data(count: alignedMax)
 
@@ -46,7 +50,6 @@ final class AudioMixer {
                     let o16 = outPtr.bindMemory(to: Int16.self)
 
                     let countMax = alignedMax / 2
-                    let countMin = alignedMin / 2
 
                     for i in 0..<countMax {
                         let aval: Int
@@ -148,24 +151,24 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     }
     
     func render(pcmBuffer: AVAudioPCMBuffer) {
-        lockQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.receivedFrameCount += 1
-            self.lastReceivedTime = Date()
-        }
-//        print("[RemoteAudioRenderer] ✅ render(pcmBuffer:) 被调用 - 帧数: \(pcmBuffer.frameLength), 格式: \(pcmBuffer.format)")
-        
         // 处理 PCM 数据
         processPCMBuffer(pcmBuffer)
     }
     
     private func processPCMBuffer(_ buffer: AVAudioPCMBuffer) {
+        let timestamp = Date()
         let audioFormat = buffer.format.streamDescription.pointee
         
         let frameLength = Int(buffer.frameLength)
         let channels = Int(audioFormat.mChannelsPerFrame)
         let bytesPerSample = Int(audioFormat.mBitsPerChannel / 8)
         let dataSize = frameLength * channels * bytesPerSample
+        
+        lockQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.receivedFrameCount += 1
+            self.lastReceivedTime = timestamp
+        }
         
         // 从 int16ChannelData 直接获取 Int16 格式数据
         if let channelData = buffer.int16ChannelData {
@@ -175,6 +178,8 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
             // ✅ 录音写入
             writer?.write(pcm: pcmData)
             onAudioData?(pcmData)
+        } else {
+            print("[RemoteAudioRenderer] ⚠️ 无法获取 int16ChannelData")
         }
     }
 
@@ -214,10 +219,30 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     nonisolated(unsafe)private var mixer = AudioMixer()
 
     nonisolated(unsafe)private var writerForFullCall: PCMWriter?
-    nonisolated(unsafe)private var lastLocalPCM: Data?
-    nonisolated(unsafe)private var lastRemotePCM: Data?
     nonisolated(unsafe)private var localAudioEngine: AVAudioEngine?
     
+    // 时间戳追踪（用于调试）
+    nonisolated(unsafe)private var lastLocalTimestamp: Date?
+    nonisolated(unsafe)private var lastRemoteTimestamp: Date?
+    nonisolated(unsafe)private var localCaptureCount: Int = 0
+    nonisolated(unsafe)private var remoteReceiveCount: Int = 0
+    nonisolated(unsafe)private var mixCount: Int = 0
+    nonisolated(unsafe)private var localSampleRate: Double = 0
+    nonisolated(unsafe)private var localChannels: Int = 0
+    nonisolated(unsafe)private var localBufferSize: Int = 0
+    
+    // 音频块结构：包含数据和开始时间戳
+    private struct AudioChunk {
+        let data: Data
+        let startTime: Date
+        let duration: TimeInterval // 音频时长（秒）
+    }
+    
+    // 缓冲队列：用于时间戳对齐混音
+    nonisolated(unsafe)private var localAudioQueue: [AudioChunk] = []
+    nonisolated(unsafe)private var remoteAudioQueue: [AudioChunk] = []
+    nonisolated(unsafe)private let maxQueueSize = 100 // 最大队列长度，防止内存溢出
+    nonisolated(unsafe)private let alignmentTolerance: TimeInterval = 0.05 // 50ms对齐容差
 
     /// 用于保证混音与写文件的顺序，避免并发写冲突
     private let mixQueue = DispatchQueue(label: "com.realtime.audio.mixQueue")
@@ -503,6 +528,15 @@ private extension WebRTCConnector {
     }
     
     func startFullCallRecording() {
+        // 重置统计信息和队列
+        localCaptureCount = 0
+        remoteReceiveCount = 0
+        mixCount = 0
+        lastLocalTimestamp = nil
+        lastRemoteTimestamp = nil
+        localAudioQueue.removeAll()
+        remoteAudioQueue.removeAll()
+        
         // 准备 writer
         let file = NSHomeDirectory() + "/Documents/full_call_\(Date().timeIntervalSince1970).wav"
         let writer = PCMWriter(path: file, sampleRate: 48000, channels: 1)
@@ -518,8 +552,20 @@ private extension WebRTCConnector {
         }
         remoteAudioRenderer?.onAudioData = { [weak self] pcm in
             guard let self = self else { return }
+            let timestamp = Date()
             self.mixQueue.async {
-                self.lastRemotePCM = pcm
+                self.lastRemoteTimestamp = timestamp
+                self.remoteReceiveCount += 1
+                
+                // 计算远程音频时长（10ms，480帧，48000Hz）
+                let remoteSampleRate = 48000.0
+                let remoteDuration = Double(pcm.count / 2) / remoteSampleRate // 样本数 / 采样率
+                
+                // 创建远程音频块并加入队列
+                let remoteChunk = AudioChunk(data: pcm, startTime: timestamp, duration: remoteDuration)
+                self.remoteAudioQueue.append(remoteChunk)
+                
+                // 尝试进行对齐混音
                 self.mixAndWriteIfNeeded()
             }
         }
@@ -528,8 +574,6 @@ private extension WebRTCConnector {
         if let rTrack = remoteAudioTrack, let rRenderer = remoteAudioRenderer {
             rTrack.add(rRenderer)
         }
-
-        print("🎙️ 【FullCall】开始录制，保存路径: \(file)")
     }
 
     func stopFullCallRecording() {
@@ -545,29 +589,99 @@ private extension WebRTCConnector {
         writerForFullCall = nil
 
         localAudioEngine?.stop()
-        // 清理缓存
-        lastLocalPCM = nil
-        lastRemotePCM = nil
+        
+        // 清理缓存和队列
+        localAudioQueue.removeAll()
+        remoteAudioQueue.removeAll()
+        lastLocalTimestamp = nil
+        lastRemoteTimestamp = nil
         // 注意：不要把 remoteAudioRenderer 置 nil（如果仍想单独使用远端录音），可按需求修改
-        print("🛑 【FullCall】停止录制")
+    }
+    
+    /// 将大块音频数据拆分成小块（用于本地100ms数据拆分成10ms块）
+    private func splitAudioChunk(_ chunk: AudioChunk, targetDuration: TimeInterval) -> [AudioChunk] {
+        let samplesPerSecond = localSampleRate > 0 ? localSampleRate : 48000.0
+        let bytesPerSample = 2 // Int16
+        let targetSamples = Int(targetDuration * samplesPerSecond)
+        let targetBytes = targetSamples * Int(bytesPerSample)
+        
+        var chunks: [AudioChunk] = []
+        var offset = 0
+        var currentTime = chunk.startTime
+        
+        while offset < chunk.data.count {
+            let remainingBytes = chunk.data.count - offset
+            let bytesToTake = min(targetBytes, remainingBytes)
+            let actualDuration = Double(bytesToTake) / (samplesPerSecond * Double(bytesPerSample))
+            
+            let subData = chunk.data.subdata(in: offset..<(offset + bytesToTake))
+            chunks.append(AudioChunk(data: subData, startTime: currentTime, duration: actualDuration))
+            
+            offset += bytesToTake
+            currentTime = currentTime.addingTimeInterval(actualDuration)
+        }
+        
+        return chunks
+    }
+    
+    /// 按照时间戳对齐进行混音
+    private func processAlignedMixing() {
+        guard let writer = writerForFullCall else { return }
+        
+        // 限制队列大小，防止内存溢出
+        if localAudioQueue.count > maxQueueSize {
+            let removed = localAudioQueue.removeFirst()
+            print("[MixAndWrite] ⚠️ 本地队列溢出，移除最旧数据: \(removed.data.count) 字节")
+        }
+        if remoteAudioQueue.count > maxQueueSize {
+            let removed = remoteAudioQueue.removeFirst()
+            print("[MixAndWrite] ⚠️ 远程队列溢出，移除最旧数据: \(removed.data.count) 字节")
+        }
+        
+        // 尝试对齐混音：找到时间戳最接近的两个块
+        while !localAudioQueue.isEmpty && !remoteAudioQueue.isEmpty {
+            let localChunk = localAudioQueue[0]
+            let remoteChunk = remoteAudioQueue[0]
+            
+            let timeDiff = abs(localChunk.startTime.timeIntervalSince(remoteChunk.startTime))
+            
+            // 如果时间差在容差范围内，进行混音
+            if timeDiff <= alignmentTolerance {
+                mixCount += 1
+                let mixed = mixer.mix(pcmA: localChunk.data, pcmB: remoteChunk.data)
+                writer.write(pcm: mixed)
+                
+                // 移除已混音的块
+                localAudioQueue.removeFirst()
+                remoteAudioQueue.removeFirst()
+            } else if localChunk.startTime < remoteChunk.startTime {
+                // 本地数据更早，等待远程数据
+                // 如果时间差太大，直接写入本地数据（避免无限等待）
+                if timeDiff > 0.2 { // 200ms容差
+                    mixCount += 1
+                    writer.write(pcm: localChunk.data)
+                    localAudioQueue.removeFirst()
+                } else {
+                    break // 等待更多数据
+                }
+            } else {
+                // 远程数据更早，等待本地数据
+                // 如果时间差太大，直接写入远程数据
+                if timeDiff > 0.2 { // 200ms容差
+                    mixCount += 1
+                    writer.write(pcm: remoteChunk.data)
+                    remoteAudioQueue.removeFirst()
+                } else {
+                    break // 等待更多数据
+                }
+            }
+        }
     }
     
     private func mixAndWriteIfNeeded() {
         // 在 mixQueue 上调用
-        guard let writer = writerForFullCall else { return }
-
-        // If both are nil, skip
-        if lastLocalPCM == nil && lastRemotePCM == nil { return }
-
-        // 选择把现有最新的两路混在一起（若一方为空，视为静音）
-        let mixed = mixer.mix(pcmA: lastLocalPCM, pcmB: lastRemotePCM)
-
-        // 写入文件
-        writer.write(pcm: mixed)
-
-        // 清空已写入数据，避免重复写入同一帧
-        lastLocalPCM = nil
-        lastRemotePCM = nil
+        // 新的混音逻辑：基于队列和时间戳对齐
+        processAlignedMixing()
     }
     
     /// 将浮点PCM缓冲区转换为int16格式的Data
@@ -615,12 +729,43 @@ private extension WebRTCConnector {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.inputFormat(forBus: 0)
+        
+        // 记录音频格式信息
+        let sampleRate = format.sampleRate
+        let channels = format.channelCount
+        let bufferSize = 960
+        
+        self.localSampleRate = sampleRate
+        self.localChannels = Int(channels)
+        self.localBufferSize = bufferSize
 
-        input.installTap(onBus: 0, bufferSize: 960, format: format) { buffer, _ in
+        input.installTap(onBus: 0, bufferSize: UInt32(bufferSize), format: format) { buffer, _ in
+            let timestamp = Date()
+            
             // ⚠️ 这里是浮点 PCM，需要转 int16
             let pcmData = self.convertFloatBufferToInt16(buffer)
-            self.lastLocalPCM = pcmData
+            
+            // 计算音频时长
+            let frameLength = Int(buffer.frameLength)
+            let audioDuration = Double(frameLength) / sampleRate
+            
+            self.localCaptureCount += 1
+            self.lastLocalTimestamp = timestamp
+            
+            // 将本地音频数据拆分成10ms块并加入队列
+            let localChunk = AudioChunk(data: pcmData, startTime: timestamp, duration: audioDuration)
+            
+            // 将100ms的大块拆分成10ms的小块（与远程音频对齐）
+            let targetChunkDuration: TimeInterval = 0.01 // 10ms
+            let splitChunks = self.splitAudioChunk(localChunk, targetDuration: targetChunkDuration)
+            
             self.mixQueue.async {
+                // 将拆分后的块加入队列
+                for chunk in splitChunks {
+                    self.localAudioQueue.append(chunk)
+                }
+                
+                // 尝试进行对齐混音
                 self.mixAndWriteIfNeeded()
             }
         }
