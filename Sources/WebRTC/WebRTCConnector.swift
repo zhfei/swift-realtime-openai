@@ -306,8 +306,6 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     nonisolated(unsafe)private var remoteAudioQueue: [AudioChunk] = []
     nonisolated(unsafe)private let maxQueueSize = 100 // 最大队列长度，防止内存溢出
     nonisolated(unsafe)private let alignmentTolerance: TimeInterval = 0.05 // 50ms对齐容差
-    
-    nonisolated(unsafe)public var onAudioRecordCompleted: ((URL) -> Void)?
 
     /// 用于保证混音与写文件的顺序，避免并发写冲突
     private let mixQueue = DispatchQueue(label: "com.realtime.audio.mixQueue")
@@ -751,15 +749,17 @@ private extension WebRTCConnector {
         // ✅ 开始转码为 M4A
         let m4aURL = fileURL.deletingPathExtension().appendingPathExtension("m4a")
         convertWavToM4A(wavURL: fileURL, outputURL: m4aURL) { [weak self] success in
+            var userInfo: [String:URL]
             if success {
-                self?.onAudioRecordCompleted?(m4aURL)
+                userInfo = ["url":m4aURL]
                 print("✅ 已成功转码为 M4A: \(m4aURL.path)")
                 // ✅ 删除 WAV（节省空间）
                 try? FileManager.default.removeItem(at: fileURL)
             } else {
-                self?.onAudioRecordCompleted?(fileURL)
+                userInfo = ["url":fileURL]
                 print("❌ M4A 转码失败，保留 WAV")
             }
+            NotificationCenter.default.post(name: NSNotification.Name("WebRTCRecoderAudioM4A"), object: userInfo)
         }
         
     }
