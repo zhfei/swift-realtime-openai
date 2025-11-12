@@ -56,6 +56,9 @@ public final class Conversation: @unchecked Sendable {
 
 	/// Callback invoked when audio playback stops.
 	public var onAudioPlaybackStopped: (() -> Void)?
+    
+    /// 通话录音文件合成完成
+    public var onAudioRecordCompleted: ((URL) -> Void)?
 
 	/// A list of messages in the conversation.
 	/// Note that this doesn't include function call events. To get a complete list, use `entries`.
@@ -86,6 +89,7 @@ public final class Conversation: @unchecked Sendable {
 				print("Unhandled error in conversation task: \(error)")
 			}
 		}
+        client.onAudioRecordCompleted = self.onAudioRecordCompleted
 	}
 
 	deinit {

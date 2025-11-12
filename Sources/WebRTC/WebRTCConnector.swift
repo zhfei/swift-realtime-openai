@@ -1,5 +1,6 @@
 import Core
 import AVFAudio
+import AVFoundation
 import CoreMedia
 import Foundation
 @preconcurrency import LiveKitWebRTC
@@ -87,12 +88,36 @@ final class PCMWriter {
     func start() {
         FileManager.default.createFile(atPath: path, contents: nil)
         fileHandle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        
+        // 记录WAV文件头参数
+        let byteRate = sampleRate * UInt32(channels) * 2
+        let blockAlign = channels * 2
+        print("""
+        [PCMWriter] 📝 WAV文件头参数（初始化）
+          - 文件路径: \(path)
+          - 采样率: \(sampleRate) Hz
+          - 声道数: \(channels)
+          - 位深度: 16 bit
+          - 字节率: \(byteRate) 字节/秒
+          - 块对齐: \(blockAlign) 字节
+          - FileHandle创建: \(fileHandle != nil ? "成功" : "失败")
+        """)
+        
         writeWAVHeader()
     }
 
     func write(pcm: Data) {
         fileHandle?.write(pcm)
         dataSize += UInt32(pcm.count)
+        
+        // 记录首次写入的参数
+        if dataSize == UInt32(pcm.count) {
+            print("""
+            [PCMWriter] ✍️ 首次写入PCM数据
+              - 写入大小: \(pcm.count) 字节 (\(pcm.count / 2) 样本)
+              - 累计大小: \(dataSize) 字节
+            """)
+        }
     }
 
     func stop() {
@@ -105,6 +130,24 @@ final class PCMWriter {
 
         fh.seek(toFileOffset: 40)
         fh.write(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
+
+        // 记录文件头更新后的完整参数
+        let byteRate = sampleRate * UInt32(channels) * 2
+        let blockAlign = channels * 2
+        let fileDuration = Double(dataSize / 2) / Double(sampleRate)
+        
+        print("""
+        [PCMWriter] 🛑 WAV文件头参数（最终）
+          - 文件路径: \(path)
+          - 采样率: \(sampleRate) Hz
+          - 声道数: \(channels)
+          - 位深度: 16 bit
+          - 字节率: \(byteRate) 字节/秒
+          - 块对齐: \(blockAlign) 字节
+          - 数据大小: \(dataSize) 字节 (\(dataSize / 2) 样本)
+          - RIFF大小: \(riffSize) 字节
+          - 文件时长: \(String(format: "%.2f", fileDuration)) 秒
+        """)
 
         try? fh.close()
     }
@@ -162,7 +205,26 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
         let frameLength = Int(buffer.frameLength)
         let channels = Int(audioFormat.mChannelsPerFrame)
         let bytesPerSample = Int(audioFormat.mBitsPerChannel / 8)
+        let sampleRate = audioFormat.mSampleRate
+        let bitsPerChannel = Int(audioFormat.mBitsPerChannel)
         let dataSize = frameLength * channels * bytesPerSample
+        let isInterleaved = audioFormat.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+        let isBigEndian = audioFormat.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
+        
+        // 记录下行音频参数（仅在首次或参数变化时记录）
+        if receivedFrameCount == 0 {
+            print("""
+            [RemoteAudio] 📥 下行音频PCM参数（首次接收）
+              - 采样率: \(String(format: "%.0f", sampleRate)) Hz
+              - 声道数: \(channels)
+              - 位深度: \(bitsPerChannel) bit
+              - 帧数: \(frameLength)
+              - 数据大小: \(dataSize) 字节 (\(dataSize / 2) 样本)
+              - 字节序: \(isBigEndian ? "Big-Endian" : "Little-Endian")
+              - 交错格式: \(isInterleaved ? "是" : "否")
+              - 音频格式: \(buffer.format)
+            """)
+        }
         
         lockQueue.async { [weak self] in
             guard let self = self else { return }
@@ -230,6 +292,7 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     nonisolated(unsafe)private var localSampleRate: Double = 0
     nonisolated(unsafe)private var localChannels: Int = 0
     nonisolated(unsafe)private var localBufferSize: Int = 0
+    nonisolated(unsafe)private var recordFilePath: String = ""
     
     // 音频块结构：包含数据和开始时间戳
     private struct AudioChunk {
@@ -243,6 +306,8 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     nonisolated(unsafe)private var remoteAudioQueue: [AudioChunk] = []
     nonisolated(unsafe)private let maxQueueSize = 100 // 最大队列长度，防止内存溢出
     nonisolated(unsafe)private let alignmentTolerance: TimeInterval = 0.05 // 50ms对齐容差
+    
+    nonisolated(unsafe)public var onAudioRecordCompleted: ((URL) -> Void)?
 
     /// 用于保证混音与写文件的顺序，避免并发写冲突
     private let mixQueue = DispatchQueue(label: "com.realtime.audio.mixQueue")
@@ -528,6 +593,11 @@ private extension WebRTCConnector {
     }
     
     func startFullCallRecording() {
+        print("""
+        [FullCallRecording] 🎙️ 开始完整通话录制
+          - 录制模式: 本地麦克风 + 远程音频混音
+        """)
+        
         // 重置统计信息和队列
         localCaptureCount = 0
         remoteReceiveCount = 0
@@ -539,6 +609,16 @@ private extension WebRTCConnector {
         
         // 准备 writer
         let file = NSHomeDirectory() + "/Documents/full_call_\(Date().timeIntervalSince1970).wav"
+        recordFilePath = file
+        
+        print("""
+        [FullCallRecording] 📝 初始化WAV文件写入器
+          - 文件路径: \(file)
+          - 目标采样率: 48000 Hz
+          - 目标声道数: 1 (单声道)
+          - 目标位深度: 16 bit
+        """)
+        
         let writer = PCMWriter(path: file, sampleRate: 48000, channels: 1)
         writer.start()
         self.writerForFullCall = writer
@@ -596,6 +676,92 @@ private extension WebRTCConnector {
         lastLocalTimestamp = nil
         lastRemoteTimestamp = nil
         // 注意：不要把 remoteAudioRenderer 置 nil（如果仍想单独使用远端录音），可按需求修改
+        
+        // 检查WAV文件并读取实际参数
+        let filePath = recordFilePath
+        let fileURL = URL(fileURLWithPath: filePath)
+        
+        print("""
+        [WAVFile] 📄 检查WAV文件
+          - 文件路径: \(filePath)
+          - URL创建方式: URL(fileURLWithPath:) ✅
+        """)
+        
+        // 检查文件是否存在
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: filePath) {
+            if let attributes = try? fileManager.attributesOfItem(atPath: filePath) {
+                let fileSize = attributes[.size] as? Int64 ?? 0
+                print("""
+                [WAVFile] ✅ 文件存在
+                  - 文件大小: \(fileSize) 字节
+                """)
+            }
+        } else {
+            print("""
+            [WAVFile] ❌ 文件不存在: \(filePath)
+            """)
+        }
+        
+        // 使用AVFoundation读取WAV文件的实际参数
+        let asset = AVURLAsset(url: fileURL)
+        var actualSampleRate: Double = 0
+        var actualChannels: Int = 0
+        var actualBitsPerChannel: Int = 0
+        var actualDuration: TimeInterval = 0
+        
+        if let audioTrack = asset.tracks(withMediaType: .audio).first {
+            let formatDescriptions = audioTrack.formatDescriptions
+            if let formatDescription = formatDescriptions.first {
+                let audioFormatDescription = formatDescription as! CMAudioFormatDescription
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(audioFormatDescription) {
+                    actualSampleRate = asbd.pointee.mSampleRate
+                    actualChannels = Int(asbd.pointee.mChannelsPerFrame)
+                    actualBitsPerChannel = Int(asbd.pointee.mBitsPerChannel)
+                }
+            }
+            actualDuration = CMTimeGetSeconds(audioTrack.timeRange.duration)
+        }
+        
+        // 记录实际WAV文件参数
+        print("""
+        [WAVFile] 📊 实际WAV文件参数（从AVFoundation读取）
+          - 采样率: \(String(format: "%.0f", actualSampleRate)) Hz
+          - 声道数: \(actualChannels)
+          - 位深度: \(actualBitsPerChannel) bit
+          - 文件时长: \(String(format: "%.2f", actualDuration)) 秒
+        """)
+        
+        // 参数对比
+        let expectedSampleRate = 48000.0
+        let expectedChannels = 1
+        let expectedBitsPerChannel = 16
+        
+        let sampleRateMatch = abs(actualSampleRate - expectedSampleRate) < 1.0
+        let channelsMatch = actualChannels == expectedChannels
+        let bitsMatch = actualBitsPerChannel == expectedBitsPerChannel
+        
+        print("""
+        [参数对比] 📋 WAV文件参数一致性检查
+          - 采样率: 期望=\(String(format: "%.0f", expectedSampleRate))Hz, 实际=\(String(format: "%.0f", actualSampleRate))Hz \(sampleRateMatch ? "✅" : "❌")
+          - 声道数: 期望=\(expectedChannels), 实际=\(actualChannels) \(channelsMatch ? "✅" : "❌")
+          - 位深度: 期望=\(expectedBitsPerChannel)bit, 实际=\(actualBitsPerChannel)bit \(bitsMatch ? "✅" : "❌")
+        """)
+        
+        // ✅ 开始转码为 M4A
+        let m4aURL = fileURL.deletingPathExtension().appendingPathExtension("m4a")
+        convertWavToM4A(wavURL: fileURL, outputURL: m4aURL) { [weak self] success in
+            if success {
+                self?.onAudioRecordCompleted?(m4aURL)
+                print("✅ 已成功转码为 M4A: \(m4aURL.path)")
+                // ✅ 删除 WAV（节省空间）
+                try? FileManager.default.removeItem(at: fileURL)
+            } else {
+                self?.onAudioRecordCompleted?(fileURL)
+                print("❌ M4A 转码失败，保留 WAV")
+            }
+        }
+        
     }
     
     /// 将大块音频数据拆分成小块（用于本地100ms数据拆分成10ms块）
@@ -648,8 +814,41 @@ private extension WebRTCConnector {
             // 如果时间差在容差范围内，进行混音
             if timeDiff <= alignmentTolerance {
                 mixCount += 1
+                
+                // 记录首次混音时的参数对比
+                if mixCount == 1 {
+                    let localSamples = localChunk.data.count / 2
+                    let remoteSamples = remoteChunk.data.count / 2
+                    let localSampleRate = localSampleRate > 0 ? localSampleRate : 48000.0
+                    let remoteSampleRate = 48000.0 // 远程音频固定为48000Hz
+                    
+                    print("""
+                    [AudioMixer] 🔀 混音参数（首次混音）
+                      - 本地音频块:
+                        * 数据大小: \(localChunk.data.count) 字节 (\(localSamples) 样本)
+                        * 时长: \(String(format: "%.2f", localChunk.duration * 1000.0)) ms
+                        * 采样率: \(String(format: "%.0f", localSampleRate)) Hz
+                        * 声道数: \(localChannels)
+                      - 远程音频块:
+                        * 数据大小: \(remoteChunk.data.count) 字节 (\(remoteSamples) 样本)
+                        * 时长: \(String(format: "%.2f", remoteChunk.duration * 1000.0)) ms
+                        * 采样率: \(String(format: "%.0f", remoteSampleRate)) Hz
+                        * 声道数: 1
+                      - 时间差: \(String(format: "%.2f", timeDiff * 1000.0)) ms
+                    """)
+                }
+                
                 let mixed = mixer.mix(pcmA: localChunk.data, pcmB: remoteChunk.data)
                 writer.write(pcm: mixed)
+                
+                // 记录首次混音后的输出参数
+                if mixCount == 1 {
+                    print("""
+                    [AudioMixer] ✅ 混音输出参数（首次混音）
+                      - 输出数据大小: \(mixed.count) 字节 (\(mixed.count / 2) 样本)
+                      - 输出时长: \(String(format: "%.2f", Double(mixed.count / 2) / 48000.0 * 1000.0)) ms
+                    """)
+                }
                 
                 // 移除已混音的块
                 localAudioQueue.removeFirst()
@@ -735,6 +934,25 @@ private extension WebRTCConnector {
         let channels = format.channelCount
         let bufferSize = 960
         
+        // 记录麦克风音频参数
+        let audioFormatDesc = format.streamDescription.pointee
+        let bitsPerChannel = Int(audioFormatDesc.mBitsPerChannel)
+        let bytesPerSample = Int(audioFormatDesc.mBitsPerChannel / 8)
+        let isInterleaved = audioFormatDesc.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+        let isBigEndian = audioFormatDesc.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
+        
+        print("""
+        [LocalAudio] 🎤 麦克风音频PCM参数（初始化）
+          - 采样率: \(String(format: "%.0f", sampleRate)) Hz
+          - 声道数: \(Int(channels))
+          - 位深度: \(bitsPerChannel) bit (原始Float32，转换为Int16)
+          - Buffer大小: \(bufferSize) 帧
+          - Buffer时长: \(String(format: "%.2f", Double(bufferSize) / sampleRate * 1000.0)) ms
+          - 字节序: \(isBigEndian ? "Big-Endian" : "Little-Endian")
+          - 交错格式: \(isInterleaved ? "是" : "否")
+          - 音频格式: \(format)
+        """)
+        
         self.localSampleRate = sampleRate
         self.localChannels = Int(channels)
         self.localBufferSize = bufferSize
@@ -748,6 +966,17 @@ private extension WebRTCConnector {
             // 计算音频时长
             let frameLength = Int(buffer.frameLength)
             let audioDuration = Double(frameLength) / sampleRate
+            
+            // 记录首次捕获的参数
+            if self.localCaptureCount == 0 {
+                print("""
+                [LocalAudio] 🎙️ 麦克风音频捕获参数（首次捕获）
+                  - 实际帧数: \(frameLength)
+                  - 转换后数据大小: \(pcmData.count) 字节 (\(pcmData.count / 2) 样本)
+                  - 音频时长: \(String(format: "%.2f", audioDuration * 1000.0)) ms
+                  - 实际采样率: \(String(format: "%.0f", sampleRate)) Hz
+                """)
+            }
             
             self.localCaptureCount += 1
             self.lastLocalTimestamp = timestamp
@@ -774,6 +1003,113 @@ private extension WebRTCConnector {
         self.localAudioEngine = engine
     }
     
+    func convertWavToM4A(wavURL: URL, outputURL: URL, completion: @escaping (Bool) -> Void) {
+        print("""
+        [WavToM4A] 🎵 开始M4A转码
+          - 输入WAV URL: \(wavURL.absoluteString)
+          - 输入WAV路径: \(wavURL.path)
+          - 输出M4A URL: \(outputURL.absoluteString)
+          - 输出M4A路径: \(outputURL.path)
+        """)
+        
+        let asset = AVURLAsset(url: wavURL)
+        
+        // 读取输入WAV文件的参数
+        var inputSampleRate: Double = 0
+        var inputChannels: Int = 0
+        var inputBitsPerChannel: Int = 0
+        var inputDuration: TimeInterval = 0
+        
+        if let audioTrack = asset.tracks(withMediaType: .audio).first {
+            let formatDescriptions = audioTrack.formatDescriptions
+            if let formatDescription = formatDescriptions.first {
+                let audioFormatDescription = formatDescription as! CMAudioFormatDescription
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(audioFormatDescription) {
+                    inputSampleRate = asbd.pointee.mSampleRate
+                    inputChannels = Int(asbd.pointee.mChannelsPerFrame)
+                    inputBitsPerChannel = Int(asbd.pointee.mBitsPerChannel)
+                }
+            }
+            inputDuration = CMTimeGetSeconds(audioTrack.timeRange.duration)
+        }
+        
+        print("""
+        [WavToM4A] 📊 输入WAV文件参数
+          - 采样率: \(String(format: "%.0f", inputSampleRate)) Hz
+          - 声道数: \(inputChannels)
+          - 位深度: \(inputBitsPerChannel) bit
+          - 文件时长: \(String(format: "%.2f", inputDuration)) 秒
+        """)
+        
+        guard let exportSession = AVAssetExportSession(asset: asset,
+                                                       presetName: AVAssetExportPresetAppleM4A) else {
+            print("""
+            [WavToM4A] ❌ AVAssetExportSession创建失败
+              - 预设: \(AVAssetExportPresetAppleM4A)
+              - 可能原因: 文件格式不支持或文件损坏
+            """)
+            completion(false)
+            return
+        }
+
+        exportSession.outputURL = outputURL
+        exportSession.outputFileType = .m4a
+        
+        print("""
+        [WavToM4A] ⚙️ 转码配置
+          - 预设: \(AVAssetExportPresetAppleM4A)
+          - 输出文件类型: M4A
+          - 输出URL: \(outputURL.path)
+        """)
+        
+        print("[WavToM4A] ▶️ 开始异步转码...")
+        
+        exportSession.exportAsynchronously {
+            switch exportSession.status {
+            case .completed:
+                // 检查输出文件
+                if FileManager.default.fileExists(atPath: outputURL.path) {
+                    if let attributes = try? FileManager.default.attributesOfItem(atPath: outputURL.path) {
+                        let fileSize = attributes[.size] as? Int64 ?? 0
+                        print("""
+                        [WavToM4A] ✅ 转码成功
+                          - 输出文件路径: \(outputURL.path)
+                          - 输出文件大小: \(fileSize) 字节
+                        """)
+                    }
+                }
+                completion(true)
+            case .failed:
+                if let error = exportSession.error {
+                    let nsError = error as NSError
+                    print("""
+                    [WavToM4A] ❌ 转码失败
+                      - 错误域: \(nsError.domain)
+                      - 错误代码: \(nsError.code)
+                      - 错误描述: \(nsError.localizedDescription)
+                      - 失败原因: \(nsError.localizedFailureReason ?? "未知")
+                      - 用户信息: \(nsError.userInfo)
+                    """)
+                } else {
+                    print("[WavToM4A] ❌ 转码失败: 未知错误")
+                }
+                completion(false)
+            case .cancelled:
+                print("[WavToM4A] ⚠️ 转码已取消")
+                completion(false)
+            case .waiting:
+                print("[WavToM4A] ⏳ 转码等待中...")
+            case .exporting:
+                print("[WavToM4A] 🔄 转码进行中... 进度: \(String(format: "%.1f", exportSession.progress * 100))%")
+            case .unknown:
+                print("[WavToM4A] ❓ 转码状态未知")
+                completion(false)
+            @unknown default:
+                print("[WavToM4A] ❓ 转码状态: \(exportSession.status.rawValue)")
+                completion(false)
+            }
+        }
+    }
 
 }
 
@@ -843,6 +1179,16 @@ extension WebRTCConnector: LKRTCPeerConnectionDelegate {
 
 	public func peerConnection(_: LKRTCPeerConnection, didChange newState: LKRTCIceConnectionState) {
 		print("ICE Connection State changed to: \(newState)")
+        if newState == .connected {
+            //延时2s 调用 startRecordingRemoteAudio()
+            DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 2, execute: { [weak self] in
+                self?.startFullCallRecording()
+            })
+        } else if newState == .closed {
+            DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 2, execute: { [weak self] in
+                self?.stopFullCallRecording()
+            })
+        }
 	}
 }
 
@@ -860,12 +1206,7 @@ extension WebRTCConnector: LKRTCDataChannelDelegate {
 			switch state {
 				case .open: 
 					status = .connected
-					//延时2s 调用 startRecordingRemoteAudio()
-					try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    startFullCallRecording()
 				case .closing, .closed: status = .disconnected
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    stopFullCallRecording()
 				default: break
 			}
 		}
