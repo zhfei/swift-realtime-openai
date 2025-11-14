@@ -18,6 +18,9 @@ import FoundationNetworking
 
 /// 混音器：把两路 16-bit PCM 混为一路。对长度不一致会做填 0 处理。
 final class AudioMixer {
+    /// 输出音量增益系数（用于放大混音后的音频）
+    var outputGain: Float = 2.0 // 默认2倍增益，可调整
+    
     /// 混音（16-bit little endian PCM）
     /// - 返回：混合后的 Data（与较大输入长度一致）
     func mix(pcmA: Data?, pcmB: Data?) -> Data {
@@ -279,6 +282,16 @@ private final class RemoteAudioRenderer: NSObject, LKRTCAudioRenderer {
     
     // 录完整通话需要的字段
     nonisolated(unsafe)private var mixer = AudioMixer()
+    
+    /// 混音输出音量增益（用于放大最终WAV文件的音量）
+    /// 默认值2.0，建议范围0.5-5.0
+    nonisolated(unsafe)public var mixedAudioOutputGain: Float = 2.0 {
+        didSet {
+            // 限制增益范围，避免过大导致削波
+            mixedAudioOutputGain = max(0.1, min(5.0, mixedAudioOutputGain))
+            mixer.outputGain = mixedAudioOutputGain
+        }
+    }
 
     nonisolated(unsafe)private var writerForFullCall: PCMWriter?
     nonisolated(unsafe)private var localAudioEngine: AVAudioEngine?
@@ -620,6 +633,9 @@ private extension WebRTCConnector {
         let writer = PCMWriter(path: file, sampleRate: 48000, channels: 1)
         writer.start()
         self.writerForFullCall = writer
+        
+        // 设置混音器的输出增益
+        mixer.outputGain = mixedAudioOutputGain
 
         // 本地 track（上行）
         startCaptureLocalPCM()
@@ -839,7 +855,9 @@ private extension WebRTCConnector {
                 }
                 
                 let mixed = mixer.mix(pcmA: localChunk.data, pcmB: remoteChunk.data)
-                writer.write(pcm: mixed)
+                // 对所有写入的音频应用音量放大
+                let amplified = amplifyAudio(mixed, gain: mixedAudioOutputGain)
+                writer.write(pcm: amplified)
                 
                 // 记录首次混音后的输出参数
                 if mixCount == 1 {
@@ -858,7 +876,9 @@ private extension WebRTCConnector {
                 // 如果时间差太大，直接写入本地数据（避免无限等待）
                 if timeDiff > 0.2 { // 200ms容差
                     mixCount += 1
-                    writer.write(pcm: localChunk.data)
+                    // 对单独写入的本地音频也应用音量放大
+                    let amplified = amplifyAudio(localChunk.data, gain: mixedAudioOutputGain)
+                    writer.write(pcm: amplified)
                     localAudioQueue.removeFirst()
                 } else {
                     break // 等待更多数据
@@ -868,7 +888,9 @@ private extension WebRTCConnector {
                 // 如果时间差太大，直接写入远程数据
                 if timeDiff > 0.2 { // 200ms容差
                     mixCount += 1
-                    writer.write(pcm: remoteChunk.data)
+                    // 对单独写入的远程音频也应用音量放大
+                    let amplified = amplifyAudio(remoteChunk.data, gain: mixedAudioOutputGain)
+                    writer.write(pcm: amplified)
                     remoteAudioQueue.removeFirst()
                 } else {
                     break // 等待更多数据
@@ -881,6 +903,43 @@ private extension WebRTCConnector {
         // 在 mixQueue 上调用
         // 新的混音逻辑：基于队列和时间戳对齐
         processAlignedMixing()
+    }
+    
+    /// 对16-bit PCM数据进行音量放大
+    /// - Parameters:
+    ///   - data: 16-bit little-endian PCM数据
+    ///   - gain: 增益系数（建议范围0.5-5.0）
+    /// - Returns: 放大后的PCM数据
+    private func amplifyAudio(_ data: Data, gain: Float) -> Data {
+        guard gain != 1.0 && data.count > 0 else {
+            return data
+        }
+        
+        guard data.count % 2 == 0 else {
+            // 数据长度必须是2的倍数（16-bit = 2字节）
+            return data
+        }
+        
+        var amplified = Data(count: data.count)
+        
+        data.withUnsafeBytes { inputPtr in
+            amplified.withUnsafeMutableBytes { outputPtr in
+                let input16 = inputPtr.bindMemory(to: Int16.self)
+                let output16 = outputPtr.bindMemory(to: Int16.self)
+                
+                for i in 0..<input16.count {
+                    // 转换为Float进行增益计算
+                    let floatValue = Float(input16[i])
+                    let amplifiedValue = floatValue * gain
+                    
+                    // 限制在Int16范围内，避免削波
+                    let clampedValue = max(-32768.0, min(32767.0, amplifiedValue))
+                    output16[i] = Int16(clampedValue)
+                }
+            }
+        }
+        
+        return amplified
     }
     
     /// 将浮点PCM缓冲区转换为int16格式的Data
